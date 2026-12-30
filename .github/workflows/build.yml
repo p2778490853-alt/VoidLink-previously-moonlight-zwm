@@ -23,13 +23,33 @@ jobs:
       - name: Build VoidLink
         run: |
           set -o pipefail
-          xcodebuild -verbose -scheme VoidLink -sdk iphoneos -configuration Debug archive -archivePath $PWD/build/VoidLink.xcarchive CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED="NO" CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED="NO"
-          mkdir -p ./build/IPA && mkdir -p ./build/IPA/Payload
-          cp -r ./build/VoidLink.xcarchive/Products/Applications/VoidLink.app ./build/IPA/Payload/VoidLink.app
-          cd ./build/IPA && zip -r ../../build/VoidLink.ipa ./Payload/* && cd ../..
-          ls -lh build/VoidLink.ipa
+          LOG=/tmp/xcodebuild.log
+          set +e
+          xcodebuild -verbose -scheme VoidLink -sdk iphoneos -configuration Debug archive -archivePath $PWD/build/VoidLink.xcarchive CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED="NO" CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED="NO" > "$LOG" 2>&1
+          rc=$?
+          echo "xcodebuild exit code: $rc"
+          echo "===== ERRORS ====="
+          grep -nE "(error:|fatal error|ld: |The following build commands failed|BUILD FAILED|note: Building targets)" "$LOG" | grep -v "warning:" | head -80 || true
+          echo "===== LAST 60 LINES ====="
+          tail -60 "$LOG"
+          if [ $rc -eq 0 ]; then
+            mkdir -p ./build/IPA && mkdir -p ./build/IPA/Payload
+            cp -r ./build/VoidLink.xcarchive/Products/Applications/VoidLink.app ./build/IPA/Payload/VoidLink.app
+            cd ./build/IPA && zip -r ../../build/VoidLink.ipa ./Payload/* && cd ../..
+            ls -lh build/VoidLink.ipa
+          fi
+          exit $rc
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: /tmp/xcodebuild.log
+          if-no-files-found: ignore
 
       - name: Upload VoidLink IPA to Artifacts
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: VoidLink.ipa
