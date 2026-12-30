@@ -22,6 +22,10 @@ jobs:
           xcodebuild -version
           ls -d /Applications/Xcode*.app
 
+      - name: Install Metal Toolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain || xcodebuild -downloadComponent MetalToolchain -verbose
+
       - name: Build VoidLink
         run: |
           set -o pipefail
