@@ -30,6 +30,10 @@
 - (NSURLRequest*) newQuitAppRequest;
 - (NSURLRequest*) newAppAssetRequestWithAppId:(NSString*)appId;
 - (void) executeRequestSynchronously:(HttpRequest*)request;
+// Host display management (Sunshine/StarCore display-devices API).
+// Pass nil operation to query, or an operation dictionary (e.g. capture) to apply.
+// Synchronous: call from a background queue. Returns parsed JSON or nil with errorMessage set.
+- (NSDictionary*) requestDisplayDevices:(NSDictionary*)operation error:(NSString**)errorMessage;
 - (NSString*) getUrlParams:(StreamConfiguration*)config;
 //- (NSString*) getCurrentPCScale;
 @end
