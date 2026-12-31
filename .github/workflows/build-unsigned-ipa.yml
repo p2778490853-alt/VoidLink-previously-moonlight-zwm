@@ -1,0 +1,66 @@
+name: Build unsigned IPA (Axixi moonlight-ios)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcodebuild -project Moonlight.xcodeproj -list
+
+      - name: Build Moonlight for iOS (unsigned)
+        shell: bash
+        run: |
+          set -o pipefail
+          build() {
+            local derived="$1"; shift
+            xcodebuild               -project Moonlight.xcodeproj               -scheme Moonlight               -configuration Release               -sdk iphoneos               -destination 'generic/platform=iOS'               -derivedDataPath "$derived"               ARCHS=arm64               ONLY_ACTIVE_ARCH=NO               CODE_SIGNING_ALLOWED=NO               CODE_SIGNING_REQUIRED=NO               CODE_SIGN_IDENTITY=""               DEVELOPMENT_TEAM=""               "$@"               build
+          }
+          if build build; then
+            echo "BUILD_DIR=build" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Build with the project's deployment target failed; retrying with IPHONEOS_DEPLOYMENT_TARGET=15.0"
+            build build15 IPHONEOS_DEPLOYMENT_TARGET=15.0
+            echo "BUILD_DIR=build15" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$(find "$BUILD_DIR/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)"
+          echo "App: $APP"
+          test -n "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" || true
+          rm -rf Payload Moonlight-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          rm -rf Payload/*.app/_CodeSignature
+          rm -f Payload/*.app/embedded.mobileprovision
+          codesign -dv Payload/*.app 2>&1 || true
+          zip -r -y Moonlight-unsigned.ipa Payload > /dev/null
+          ls -lh Moonlight-unsigned.ipa
+          unzip -l Moonlight-unsigned.ipa | head -n 30
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moonlight-unsigned-ipa
+          path: Moonlight-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
