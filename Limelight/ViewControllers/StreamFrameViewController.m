@@ -12,6 +12,7 @@
 #import "StreamManager.h"
 #import "ControllerSupport.h"
 #import "DataManager.h"
+#import "HttpManager.h"
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -359,7 +360,10 @@
 #if !TARGET_OS_TV
         [_overlayView setEditable:NO];
 #endif
-        [_overlayView setUserInteractionEnabled:NO];
+        // Tapping the detailed stats overlay opens the game/settings menu
+        [_overlayView setUserInteractionEnabled:YES];
+        UITapGestureRecognizer* overlayTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(statsOverlayTapped)];
+        [_overlayView addGestureRecognizer:overlayTap];
         [_overlayView setSelectable:NO];
         [_overlayView setScrollEnabled:NO];
         
@@ -471,9 +475,134 @@
 
 - (void)edgeSwiped {
     Log(LOG_I, @"User swiped to end stream");
-    NSArray *options = @[@"断开连接", @"切换性能信息", @"弹出软键盘"];
+    [self showGameMenu];
+}
+
+- (void)statsOverlayTapped {
+    [self showGameMenu];
+}
+
+- (void)showGameMenu {
+    NSArray *options = @[@"切换显示器", @"切换性能信息", @"弹出软键盘", @"断开连接"];
     [self showActionSheetWithTitle:@"游戏菜单" options:options];
-    //    [self returnToMainFrame];
+}
+
+// Send a key chord (Win32 VK codes) to the host, e.g. Ctrl+Alt+Shift+F1
+- (void)sendKeyChord:(NSArray<NSNumber*>*)keyCodes {
+    for (NSNumber* code in keyCodes) {
+        LiSendKeyboardEvent(0x8000 | [code shortValue], KEY_ACTION_DOWN, 0);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (NSNumber* code in [keyCodes reverseObjectEnumerator]) {
+            LiSendKeyboardEvent(0x8000 | [code shortValue], KEY_ACTION_UP, 0);
+        }
+    });
+}
+
+// Legacy display switching via host hotkeys (Ctrl+Alt+Shift+F1..F4, Win+P),
+// used when the host has no display-devices API.
+- (void)showLegacyDisplaySwitcher {
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"切换显示器"
+                                                                   message:@"主机不支持显示器管理接口，使用快捷键切换"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    for (int i = 1; i <= 4; i++) {
+        short fKey = 0x70 + (i - 1); // VK_F1..VK_F4
+        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"显示器 %d", i]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction* action) {
+            // VK_LCONTROL=0xA2, VK_LMENU(Alt)=0xA4, VK_LSHIFT=0xA0
+            [self sendKeyChord:@[@0xA2, @0xA4, @0xA0, @(fKey)]];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Win+P（显示器模式）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction* action) {
+        // VK_LWIN=0x5B, VK_P=0x50
+        [self sendKeyChord:@[@0x5B, @0x50]];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+    }
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showDisplaySwitcher {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        HttpManager* hMan = [[HttpManager alloc] initWithAddress:self.streamConfig.host
+                                                       httpsPort:self.streamConfig.httpsPort
+                                                      serverCert:self.streamConfig.serverCert];
+        NSString* error = nil;
+        NSDictionary* result = [hMan requestDisplayDevices:nil error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSArray* devices = [result objectForKey:@"devices"];
+            if (result == nil || ![result[@"status"] boolValue] || ![devices isKindOfClass:[NSArray class]] || devices.count == 0) {
+                Log(LOG_W, @"Display devices unavailable: %@", error);
+                [self showLegacyDisplaySwitcher];
+                return;
+            }
+            UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"切换显示器"
+                                                                           message:@"点击显示器即可切换串流画面"
+                                                                    preferredStyle:UIAlertControllerStyleActionSheet];
+            for (NSDictionary* device in devices) {
+                if (![device isKindOfClass:[NSDictionary class]]) continue;
+                NSString* deviceId = device[@"device_id"];
+                NSString* name = device[@"name"] ?: @"显示器";
+                BOOL active = [device[@"active"] boolValue];
+                BOOL capturing = [device[@"capturing"] boolValue];
+                BOOL primary = [device[@"primary"] boolValue];
+                NSMutableString* title = [NSMutableString stringWithString:name];
+                if (primary) [title appendString:@"（主屏）"];
+                if (capturing) [title appendString:@" · 正在串流 ✓"];
+                else if (!active) [title appendString:@" · 未启用"];
+                if (device[@"width"] && device[@"height"]) {
+                    [title appendFormat:@"  %@×%@", device[@"width"], device[@"height"]];
+                }
+                UIAlertAction* action = [UIAlertAction actionWithTitle:title
+                                                                 style:UIAlertActionStyleDefault
+                                                               handler:^(UIAlertAction* a) {
+                    [self switchToDisplay:deviceId];
+                }];
+                [action setEnabled:active && !capturing];
+                [alert addAction:action];
+            }
+            [alert addAction:[UIAlertAction actionWithTitle:@"Win+P（显示器模式）"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction* a) {
+                [self sendKeyChord:@[@0x5B, @0x50]];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+            if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                alert.popoverPresentationController.sourceView = self.view;
+                alert.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+            }
+            [self presentViewController:alert animated:YES completion:nil];
+        });
+    });
+}
+
+- (void)switchToDisplay:(NSString*)deviceId {
+    if (deviceId == nil) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        HttpManager* hMan = [[HttpManager alloc] initWithAddress:self.streamConfig.host
+                                                       httpsPort:self.streamConfig.httpsPort
+                                                      serverCert:self.streamConfig.serverCert];
+        NSString* error = nil;
+        NSDictionary* operation = @{@"device_id": deviceId, @"action": @"capture"};
+        NSDictionary* result = [hMan requestDisplayDevices:operation error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (result == nil || ![result[@"status"] boolValue]) {
+                NSString* message = result[@"message"] ?: (error ?: @"主机拒绝了这项设置");
+                UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"切换显示器失败"
+                                                                               message:message
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }
+            // On success the stream picture switches on its own; stats overlay stays up.
+        });
+    });
 }
 
 
@@ -488,7 +617,9 @@
                                                          style:UIAlertActionStyleDefault
                                                        handler:^(UIAlertAction * _Nonnull action) {
             //            NSLog(@"选项 %@", option);
-            if ([option isEqualToString:@"断开连接"]) {
+            if ([option isEqualToString:@"切换显示器"]) {
+                [self showDisplaySwitcher];
+            } else if ([option isEqualToString:@"断开连接"]) {
                 // 执行选项1的操作
                 [self returnToMainFrame];
             } else if ([option isEqualToString:@"切换性能信息"]) {
@@ -533,6 +664,7 @@
 }
 
 - (void) startHUD {
+    [self->_statsUpdateTimer invalidate];
     self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
                                                                target:self
                                                              selector:@selector(updateStatsOverlay)
@@ -552,13 +684,10 @@
         
         [self->_controllerSupport connectionEstablished];
         
-        if (self->_settings.statsOverlay) {
-            self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
-                                                                       target:self
-                                                                     selector:@selector(updateStatsOverlay)
-                                                                     userInfo:nil
-                                                                      repeats:YES];
-        }
+        // Detailed stats overlay is on by default when a connection starts;
+        // it can be toggled off from the game menu (tap the overlay).
+        [self startHUD];
+        [self updateStatsOverlay];
     });
 }
 
