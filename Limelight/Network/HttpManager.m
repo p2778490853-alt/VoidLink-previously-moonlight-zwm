@@ -370,6 +370,66 @@
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 
+- (NSDictionary*) requestDisplayDevices:(NSDictionary*)operation error:(NSString**)errorMessage {
+    if (![self ensureHttpsUrlPopulated:NO]) {
+        if (errorMessage) *errorMessage = @"无法连接主机";
+        return nil;
+    }
+
+    NSString* urlString = [NSString stringWithFormat:@"%@/display-devices?uniqueid=%@&uuid=%@",
+                           _baseHTTPSURL, _uniqueId, [[NSUUID UUID] UUIDString]];
+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
+    [request setTimeoutInterval:NORMAL_TIMEOUT_SEC];
+    if (operation != nil) {
+        NSData* body = [NSJSONSerialization dataWithJSONObject:operation options:0 error:nil];
+        [request setHTTPMethod:@"POST"];
+        [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [request setHTTPBody:body];
+    }
+
+    __block NSData* respData = nil;
+    __block NSInteger respStatus = 0;
+    __block NSError* respError = nil;
+    dispatch_semaphore_t lock = dispatch_semaphore_create(0);
+    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
+    [[urlSession dataTaskWithRequest:request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
+        respData = data;
+        respError = error;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            respStatus = [(NSHTTPURLResponse*)response statusCode];
+        }
+        dispatch_semaphore_signal(lock);
+    }] resume];
+    dispatch_semaphore_wait(lock, DISPATCH_TIME_FOREVER);
+    [urlSession invalidateAndCancel];
+
+    if (respError != nil) {
+        if (errorMessage) *errorMessage = [respError localizedDescription];
+        return nil;
+    }
+    if (respStatus == 404 || respStatus == 405 || respStatus == 501) {
+        if (errorMessage) *errorMessage = @"此主机不支持显示器管理接口";
+        return nil;
+    }
+    if (respData == nil || [respData length] == 0) {
+        if (errorMessage) *errorMessage = @"主机返回空的显示器管理响应";
+        return nil;
+    }
+    // Older Sunshine responds HTTP 200 with an XML error body for unknown endpoints
+    NSString* text = [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding];
+    if ([[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] hasPrefix:@"<"]) {
+        if (errorMessage) *errorMessage = @"此主机不支持显示器管理接口";
+        return nil;
+    }
+    NSError* jsonError = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:respData options:0 error:&jsonError];
+    if (![json isKindOfClass:[NSDictionary class]]) {
+        if (errorMessage) *errorMessage = @"主机返回无效的显示器管理响应";
+        return nil;
+    }
+    return json;
+}
+
 - (NSString*) bytesToHex:(NSData*)data {
     const unsigned char* bytes = [data bytes];
     NSMutableString *hex = [[NSMutableString alloc] init];
