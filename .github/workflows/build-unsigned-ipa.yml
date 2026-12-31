@@ -2,6 +2,11 @@ name: Build unsigned IPA (Axixi moonlight-ios)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - build-axixi-unsigned-ipa
+    paths:
+      - .github/workflows/build-unsigned-ipa.yml
 
 permissions:
   contents: read
